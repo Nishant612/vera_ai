@@ -7,12 +7,12 @@ from urllib.request import Request, urlopen
 from dataclasses import asdict
 from pathlib import Path
 import composer
-from submission import build, load
+from submission import load
 
 FIELDS = ("decision_quality", "specificity", "category_fit", "merchant_fit", "engagement_compulsion")
 
 
-def evaluate(root):
+def evaluate(root, baseline=None):
     if not composer.ENABLED:
         raise SystemExit("Set GROQ_API_KEY or OPENAI_API_KEY in .env or enable VERA_MODEL=1 with an environment key.")
     sys.path.append(str(root))
@@ -54,16 +54,26 @@ def evaluate(root):
     scorer = StrictJudge(provider, None)
     from bot import draft_message
     drafts = []
+    saved = {}
+    if baseline:
+        old = json.loads(baseline.read_text(encoding="utf8"))
+        saved = {r["draft"]["test_id"]:r["draft"] for r in old["results"]}
     for pair in pairs:
+        if baseline:
+            drafts.append((saved[pair["test_id"]],None))
+            continue
         m = db["merchants"][pair["merchant_id"]]
         cat = db["categories"][m["category_slug"]]
         t = db["triggers"][pair["trigger_id"]]
         c = db["customers"].get(pair.get("customer_id"))
         draft = dict(test_id=pair["test_id"], **draft_message(cat,m,t,c))
         drafts.append((draft, composer.plan(cat,m,t,draft)))
+    paths = {}
     for i in range(0,len(drafts),10):
-        composer.refine(drafts[i:i+10])
+        paths.update(composer.refine(drafts[i:i+10], evaluation=True))
     print("Composition", composer.stats)
+    if composer.stats["fallback"]:
+        raise SystemExit([(d["test_id"],paths[id(d)]) for d,_ in drafts if paths.get(id(d),"").startswith("fallback")])
     rows = []
     for pair, (draft, _) in zip(pairs, drafts, strict=True):
         m = db["merchants"][pair["merchant_id"]]
@@ -71,14 +81,17 @@ def evaluate(root):
         t = db["triggers"][pair["trigger_id"]]
         score = scorer.score(draft, db["categories"][m["category_slug"]], m, t, c)
         print(pair["test_id"], score.total, "/50")
-        rows.append(dict(draft=draft, score=asdict(score), total=score.total))
+        rows.append(dict(draft=draft, composition="saved_baseline" if baseline else paths.get(id(draft),"local_by_design"),
+                         score=asdict(score), total=score.total))
     report = dict(model=composer.MODEL, judge=composer.MODEL if composer.GROQ else "gpt-4o-mini",
                   model_choices=composer.stats["accepted"], offline_choices=composer.stats["fallback"],
                   averages={f:round(sum(r["score"][f] for r in rows)/len(rows),2) for f in FIELDS},
                   mean_total=round(sum(r["total"] for r in rows)/len(rows),2), results=rows)
-    Path("evaluation.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
+    if baseline:
+        report["model"] = old["model"]
+    Path("baseline.json" if baseline else "evaluation.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     print(report["averages"], report["mean_total"], "/50")
 
 
 if __name__ == "__main__":
-    evaluate(Path(sys.argv[1]).resolve())
+    evaluate(Path(sys.argv[1]).resolve(),Path(sys.argv[2]) if len(sys.argv)>2 else None)

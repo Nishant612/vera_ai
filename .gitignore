@@ -24,4 +24,5 @@ __pycache__/
 scratch/
 expanded/
 evaluation.json
+baseline.json
 .env.*

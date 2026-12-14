@@ -52,6 +52,18 @@ def slot_label(slot):
     return slot.get("label")
 
 
+def ordered_slots(customer, payload):
+    slots = payload.get("available_slots") or payload.get("next_session_options") or []
+    if customer.get("preferences", {}).get("preferred_slots") != "weekday_evening":
+        return slots
+    def preferred(slot):
+        if not slot.get("iso"):
+            return False
+        dt = stamp(slot["iso"])
+        return dt.weekday() < 5 and dt.hour >= 17
+    return sorted(slots, key=preferred, reverse=True)
+
+
 def customer_text(c, m, k, p):
     shop = m.get("identity", {})
     merchant = shop.get("name", "Your provider")
@@ -67,7 +79,7 @@ def customer_text(c, m, k, p):
     intro = f"Hi {recipient}, " + merchant
     if pref.get("channel") == "whatsapp_via_son":
         intro = f"Namaste, {recipient} ke liye {merchant}" if mixed else f"Hello, a note for {recipient} from {merchant}"
-    slots = p.get("available_slots") or p.get("next_session_options") or []
+    slots = ordered_slots(c, p)
     slot = slot_label(slots[0]) if slots else None
     if k == "recall_due" and p.get("due_date"):
         service = words(p.get("service_due")) or "follow-up"
@@ -81,7 +93,7 @@ def customer_text(c, m, k, p):
     elif k == "chronic_refill_due" and p.get("stock_runs_out_iso"):
         due = p["stock_runs_out_iso"][:10]
         morning = pref.get("preferred_slots") == "morning_delivery"
-        fact = (f"refill ka estimate {due} hai. " + ("Subah delivery ke liye stock check karein?" if morning else "Stock check karein?") if mixed else
+        fact = (f"{due} tak supply khatam ho sakti hai. " + ("Gap se bachne ke liye subah ki delivery ka stock aaj check karein?" if morning else "Stock aaj check karein?") if mixed else
                 f"your supply may run out on {due}. Shall we check stock before then?")
         if p.get("last_refill"):
             fact = (f"last refill {p['last_refill']} ko tha. " if mixed else f"Based on your {p['last_refill']} refill, ") + fact
@@ -97,15 +109,23 @@ def customer_text(c, m, k, p):
         timing = f" ({when})" if when else ""
         fact = (f"kal ki appointment{timing} ke liye aa paayenge?" if mixed else
                 f"can you confirm tomorrow’s appointment{timing} so we can plan your visit?")
-        if not when and last:
-            fact = (f"last visit {last} ko thi. " if mixed else f"you last visited on {last}. ") + fact.capitalize()
+        service = p.get("service") or p.get("service_name")
+        if service:
+            fact = f"{words(service)} — " + fact
+        elif not when:
+            fact = ("kal aapki appointment hai. Aaj YES bhej kar apna slot confirm karein, ya STOP." if mixed
+                    else "your appointment is tomorrow. Reply YES today to confirm your visit so we can plan your slot, or STOP.")
+            return intro + (" se — " if mixed else " here — ") + fact
         slot = None
     elif p.get("days_since_last_visit"):
         fact = f"it’s been {p['days_since_last_visit']} days since your visit."
         trials = next((o.get("title") for o in m.get("offers", []) if o.get("status") == "active"
                        and "trial" in str(o.get("title")).lower()), None)
         if slug == "gyms" and trials and "winback_offers" in c.get("consent",{}).get("scope",[]):
-            fact += f" Ready to ease back in? Reply YES to check if our {trials} offer applies to returning members, or STOP."
+            period = p.get("previous_membership_months")
+            if period:
+                fact += f" After {period} months with us, you can start back at your own pace."
+            fact += f" Reply YES to check returning-member eligibility for {trials}, or STOP."
             return intro + " here — " + fact
         elif slug == "gyms" and pref.get("preferred_slots") == "weekday_evening":
             fact += " Shall we check a weekday evening slot for an easy first session back?"
@@ -119,10 +139,23 @@ def customer_text(c, m, k, p):
                     "dentists": "would you like us to check appointment times before you travel?",
                     "gyms": "shall we check times for a return class?"
                 }.get(slug, "dobara visit plan karein?" if mixed else "would you like a return visit?"))
-        if last:
+        if p.get("placeholder"):
+            if k == "recall_due" and slug == "gyms":
+                fact = "ready to get back to class? Let’s check this week’s timings before you make the trip"
+            elif k == "chronic_refill_due":
+                fact = "your refill reminder is due. Shall we check the details with the team today so you can avoid an extra trip?"
+            elif k == "customer_lapsed_soft" and slug == "pharmacies" and mixed:
+                fact = "kaafi din ho gaye. Aaj aane se pehle stock check karein taaki aapka chakkar na lage?"
+            elif k == "customer_lapsed_soft" and slug == "dentists":
+                fact = "it’s been a while since your last visit. Shall we check this week’s dental appointment times before you travel?"
+        elif last:
             visits = rel.get("visits_total")
             if k == "recall_due" and slug == "gyms" and visits and not mixed:
                 fact = f"you’ve joined us for {visits} visits, most recently on {last}. Ready to check class times for this week?"
+            elif k == "chronic_refill_due" and visits and not mixed:
+                fact = f"your last visit was {last}, after {visits} visits in total. Shall we check whether a refill is due before you travel?"
+            elif k == "customer_lapsed_soft" and slug == "pharmacies" and visits and mixed:
+                fact = f"aapki {visits} visits ke liye shukriya. Last visit {last} ko thi. Aaj aane se pehle stock check karein, taaki extra trip na lage?"
             else:
                 fact = (f"last visit {last} ko thi. " if mixed else f"you last visited on {last}. ") + fact.capitalize()
     if slot:
@@ -150,8 +183,10 @@ def merchant_text(cat, m, k, p):
     if k in ("research_digest", "regulation_change", "cde_opportunity"):
         item = digest(cat, p)
         fact = " — ".join(filter(None, [item.get("source"), item.get("title")]))
-        if k == "cde_opportunity" and item.get("date"):
-            fact += f" on {item['date'][:10]} · {item.get('credits', p.get('credits',''))} credits"
+        if k == "cde_opportunity" and p.get("credits"):
+            fact = f"the latest CDE opportunity offers {p['credits']} credits"
+            if p.get("fee"):
+                fact += f" ({words(p['fee'])})"
         if p.get("deadline_iso") and p["deadline_iso"] not in fact:
             fact += f". Deadline {p['deadline_iso']}"
         count = m.get("customer_aggregate", {}).get("high_risk_adult_count")
@@ -162,22 +197,22 @@ def merchant_text(cat, m, k, p):
             fact += ". " + item["summary"].split(". ")[0]
             ask = f"Want a checklist for your practice{location}?"
         elif k == "cde_opportunity":
-            if item.get("actionable"):
-                fact += ". " + item["actionable"]
-            ask = f"Want the session highlights for your practice{location}?"
+            ask = f"Want the session details to check if it fits your clinic schedule{location}?"
     elif k in ("perf_dip", "perf_spike", "seasonal_perf_dip"):
         metric = p.get("metric", "calls")
         delta = p.get("delta_pct", perf.get("delta_7d", {}).get(metric + "_pct"))
-        if p.get("placeholder") and delta and ((delta > 0) != (k == "perf_spike")):
+        if p.get("placeholder") and "delta_pct" not in p:
             delta = None
-            fact = "checking the latest performance alert"
+            fact = "your listing just flagged " + ("a spike" if k=="perf_spike" else "a dip")
         if delta is not None:
             fact = f"{metric} {delta:+.0%} over {p.get('window','7d')}"
         if metric in perf and perf.get("window_days"):
             days = perf["window_days"]
             fact += f". Your {days}-day total is {perf[metric]} {metric}"
             peer = cat.get("peer_stats", {}).get(f"avg_{metric}_{days}d")
-            if peer is not None:
+            if p.get("placeholder") and metric != "views" and perf.get("views"):
+                fact += f" across {perf['views']} views"
+            elif peer is not None:
                 fact += f" vs {peer} for category peers"
         ask = f"Want a post to turn local searches into {topic} for {anchor}?"
         if k == "seasonal_perf_dip" and p.get("is_expected_seasonal"):
@@ -186,7 +221,7 @@ def merchant_text(cat, m, k, p):
         elif "unverified_gbp" in m.get("signals", []):
             ask = f"Want steps to verify your Google listing so you can manage how customers reach you{location}?"
         elif p.get("likely_driver"):
-            ask = f"Want a follow-up to the {words(p['likely_driver'])} inviting enquiries{location}?"
+            ask = f"Want a follow-up to the {words(p['likely_driver'])} while interest is up{location}?"
     elif k == "renewal_due":
         sub = {**m.get("subscription", {}), **p}
         if "days_remaining" in sub:
@@ -207,18 +242,15 @@ def merchant_text(cat, m, k, p):
             f"invite people to message {ident.get('name','your team')} for timings and availability")
         history = [h.get("body","") for h in m.get("conversation_history",[]) if h.get("from") == "vera"]
         if "thali" in str(p.get("intent_topic")) and "thali" in offer.lower():
-            orders = next((re.search(r"\b(\d+) orders/day", x) for x in reversed(history)
-                           if "thali" in x.lower() and re.search(r"\b(\d+) orders/day", x)), None)
-            fact = f"for the corporate lunch plan, use {offer} as a reference"
-            if orders:
-                fact += f" (last reported average {orders[1]} orders/day)"
-            fact += ". Quote bulk orders by headcount and delivery time"
+            fact = f"your listing drew {evidence}. " if evidence else ""
+            fact += f"For office lunches, show {offer} as a reference. Ask for headcount and delivery time before quoting"
         if "kids_yoga" in str(p.get("intent_topic")):
             proposal = next((re.search(r"\b\d+-week program, \d+ classes/week, age \d+-\d+", x)
                              for x in reversed(history) if "yoga" in x.lower()
                              and re.search(r"\b\d+-week program, \d+ classes/week, age \d+-\d+", x)), None)
             if proposal:
-                fact = f"for the kids’ yoga summer camp, test our proposed {proposal[0]} with parents before setting dates"
+                fact = f"your listing drew {evidence}. " if evidence else ""
+                fact += f"Test interest in a kids’ yoga summer camp — proposed {proposal[0]}"
             elif evidence:
                 fact += f". With {evidence}, test parent interest before setting dates"
         ask = f"Want the listing copy for families{location}?" if "kids_yoga" in str(p.get("intent_topic")) else f"Want the enquiry draft for offices{location}?" if "thali" in str(p.get("intent_topic")) else "Want the listing copy?"
@@ -239,6 +271,8 @@ def merchant_text(cat, m, k, p):
         ask = f"Want a shelf checklist for your next stock order{location}?"
     elif k == "gbp_unverified":
         fact = f"{ident.get('name','Your listing')} is unverified. Route — {words(p.get('verification_path'))}"
+        if p.get("estimated_uplift_pct"):
+            fact += f". Estimated uplift {p['estimated_uplift_pct']:.0%}, not guaranteed"
         if evidence:
             fact += f". Your listing drew {evidence}"
         ask = f"Want verification steps to keep your hours accurate for customers{location}?"
@@ -246,7 +280,9 @@ def merchant_text(cat, m, k, p):
         fact = f"{p['days_since_expiry']} days since expiry, {p.get('lapsed_customers_added_since_expiry', 'more')} newly lapsed customers"
         ask = "Want a return-visit draft?"
     elif k == "competitor_opened" and p.get("competitor_name"):
-        fact = f"{p['competitor_name']} opened {p.get('distance_km','')} km away with {p.get('their_offer','a new listing')}"
+        distance = f" {p['distance_km']} km away" if "distance_km" in p else ""
+        date = f" on {p['opened_date']}" if p.get("opened_date") else ""
+        fact = f"{p['competitor_name']} opened{distance}{date} with {p.get('their_offer','a new listing')}"
         if offer:
             fact += f". Your current listing is {offer}"
         ask = f"Want a post highlighting {anchor}?"
@@ -273,7 +309,7 @@ def merchant_text(cat, m, k, p):
             fact += f". Your listing{location} drew {evidence}"
         if delta is not None:
             fact += f", calls {delta:+.0%} over 7 days"
-        ask = "Want a quick performance recap before deciding on renewal?"
+        ask = "Want a performance recap to see what’s changed before you renew?"
     elif k in ("festival_upcoming","milestone_reached","dormant_with_vera","competitor_opened") and evidence:
         fact = f"{ident.get('name','your listing')}{location} drew {evidence}"
         if k == "festival_upcoming":
@@ -286,7 +322,7 @@ def merchant_text(cat, m, k, p):
             fact += ". Let’s mark the milestone with honest customer feedback"
             ask = "Want a feedback request for customers after their next visit?"
         elif k == "dormant_with_vera":
-            ask = f"Want a fresh post to turn those calls into {topic} this week?"
+            ask = f"Want a fresh post to turn those enquiries into {topic} before the weekend?"
         else:
             fact += ". With a new competitor nearby, lead with " + anchor
             ask = f"Want a post to bring in {topic} this week?"
@@ -319,7 +355,7 @@ def draft_message(category, merchant, trigger, customer=None):
             request_text = previous[-1].get("body", "")
             match = re.search(r"focus on ([\w &-]{3,55})[.!]?$", request_text, re.I)
             if match and ". Want " in body:
-                body = body.rsplit(". Want ",1)[0] + f". Want a post on {match[1]} as requested? Reply YES or STOP."
+                body = body.rsplit(". Want ",1)[0] + f". Want a post on {match[1]} as requested, without cutting your price? Reply YES or STOP."
     purpose = {"research_digest":"Connect a sourced finding to the practice before offering details",
                "regulation_change":"Highlight the compliance deadline and its source",
                "competitor_opened":"Differentiate the business without inventing a counteroffer",
@@ -377,7 +413,7 @@ def healthz():
 @app.get("/v1/metadata")
 def metadata():
     return dict(team_name="Team Nishant", team_members=["Nishant Pal"], model=composer.MODEL if composer.ENABLED else "deterministic templates",
-                approach="verified facts, constrained composition and conversation state", version="3.1.0",
+                approach="verified facts, constrained composition and conversation state", version="3.2.0",
                 contact_email=os.getenv("CONTACT_EMAIL", "pal975416@gmail.com"),
                 submitted_at=os.getenv("SUBMITTED_AT", started))
 
@@ -507,7 +543,7 @@ def tick():
                 actions.append(action)
             if len(actions) == 20:
                 break
-    composer.refine(actions)
+    outcomes = composer.refine(actions) or {}
     finished = []
     with lock:
         for action, row in actions:
@@ -525,7 +561,13 @@ def tick():
             action["template_params"] = action["body"].split(", ", 1)
             state["opening"] = action["body"]
             finished.append(action)
-    return dict(actions=finished)
+    # Keep the judge's JSON schema unchanged. Expose only per-request totals.
+    paths = [outcomes.get(id(action), "local") for action in finished]
+    return dict(actions=finished), 200, {
+        "X-Vera-Model":str(paths.count("model")),
+        "X-Vera-Fallback":str(sum(path.startswith("fallback:") for path in paths)),
+        "X-Vera-Local":str(paths.count("local")),
+    }
 
 
 def send(body, cta="none"):
@@ -551,7 +593,7 @@ def respond(state, msg):
     if re.search(r"\b(busy|later|tomorrow|not now|baad mein)\b", msg):
         return dict(action="wait", wait_seconds=86400 if "tomorrow" in msg else 1800, rationale="Requested a pause")
     if cid:
-        slots = p.get("available_slots") or p.get("next_session_options") or []
+        slots = ordered_slots(customer, p)
         if slots and ("other" in msg or "second" in msg or "another" in msg):
             if len(slots) > 1:
                 state["slot"] = 1
@@ -565,7 +607,7 @@ def respond(state, msg):
             return send("Thanks for letting us know. Please contact the team directly if you need a different time.")
         if k == "chronic_refill_due":
             return send("Please check availability directly with the team before travelling. No order has been placed.")
-        if k == "customer_lapsed_hard" and "returning members" in state.get("opening",""):
+        if k == "customer_lapsed_hard" and "returning-member" in state.get("opening",""):
             return send("The listing doesn’t specify returning-member eligibility. Please check with the studio before making a trip.")
         return send("Please confirm directly with our team. No booking or order has been placed.")
     if re.search(r"\b(cost|price|fee|kitna|how much)\b", msg):
@@ -576,6 +618,8 @@ def respond(state, msg):
         item = digest(stores["category"].get(m.get("category_slug"), {}), p)
         state["shared"] = True
         details = " ".join(filter(None, [item.get("summary") or item.get("title"), item.get("actionable"), item.get("source")]))
+        if k=="cde_opportunity":
+            details = " ".join(filter(None,[item.get("title"),item.get("date"),details]))
         return send(details or "I don’t have the full text in this update.")
     if "who are you" in msg:
         return send("I’m Vera, magicpin’s assistant for business listings and customer reminders.")

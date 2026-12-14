@@ -51,6 +51,15 @@ def verify_model():
         push("trigger","test",dict(kind="renewal_due",merchant_id="m",
                                   payload={"days_remaining":5,"plan":"Pro"}))
     with patch.object(composer, "ENABLED", True):
+        composer.reset()
+        a, b = {"body":"A"}, {"body":"B"}
+        base = dict(support=[""], cta=["Yes", "Ask"])
+        ra, rb = dict(base,opening="One"), dict(base,opening="Two")
+        with patch.object(composer,"request_choices",side_effect=[[[0,1],None],[[0,0]]]) as choices:
+            paths = composer.refine([(a,ra),(b,rb)])
+            assert choices.call_args_list[1].args[0] == [rb]
+            assert a["body"]=="One Ask" and b["body"]=="Two Yes"
+            assert paths == {id(a):"model",id(b):"model"}
         seed()
         with patch.object(composer,"request_choices",return_value=[[1,1]]):
             msg = run()[0]
@@ -58,10 +67,14 @@ def verify_model():
             assert ", ".join(msg["template_params"]) == msg["body"]
         for value in ([[99,0]], [["Free ₹999",1]], None, TimeoutError(), OSError()):
             seed()
-            with patch.object(composer,"request_choices",side_effect=[value]):
+            with patch.object(composer,"request_choices",side_effect=[value,value]):
                 msg = run()[0]
                 assert "Want a performance recap" in msg["body"] and "999" not in msg["body"]
                 assert composer.stats["fallback"] == 1
+        seed()
+        with patch.object(composer,"request_choices",side_effect=[TimeoutError(),[[1,1]]]):
+            assert "7 calls" in run()[0]["body"]
+            assert composer.stats == {"accepted":1,"fallback":0}
         seed()
         def update(rows):
             push("merchant","m",dict(category_slug="salons",identity={"name":"Updated"}),2)
@@ -87,7 +100,7 @@ def verify():
     assert not any(check(client.healthz())["contexts_loaded"].values())
     db = load(root/"expanded")
     metadata = check(client.metadata())
-    assert metadata["team_members"] and metadata["version"] == "3.1.0"
+    assert metadata["team_members"] and metadata["version"] == "3.2.0"
     assert app.test_client().get("/").json["status"] == "ok"
     assert check(client.healthz())["status"] == "ok"
     for name, scope in zip(db, ["category","merchant","customer","trigger"]):
@@ -154,6 +167,15 @@ def verify():
     event = dict(kind="appointment_tomorrow",payload={"appointment_time":"11:15 AM"})
     reminder = compose({},shop,event,dict(identity={"name":"Sam"},relationship={"last_visit":"2026-03-01"}))
     assert "11:15 AM" in reminder["body"] and "Draft only" in reminder["rationale"]
+    sparse = compose({},shop,dict(kind="appointment_tomorrow",payload={"placeholder":True}),
+                     dict(identity={"name":"Sam"},relationship={"last_visit":"2026-03-01"}))
+    assert "tomorrow" in sparse["body"] and "2026-03-01" not in sparse["body"]
+    from bot import ordered_slots
+    times_available = [{"iso":"2026-11-05T09:00:00+05:30"},{"iso":"2026-11-05T18:00:00+05:30"}]
+    customer = dict(identity={"name":"Sam"},preferences={"preferred_slots":"weekday_evening"})
+    payload = dict(due_date="2026-11-10",available_slots=times_available)
+    assert ordered_slots(customer,payload)[0] == times_available[1]
+    assert "06:00 PM" in compose({},shop,dict(kind="recall_due",payload=payload),customer)["body"]
     scores = [judge.LLMScorer(None,None)._fallback_score(a).total for a in actions]
     assert min(scores)>0
     print(f"PASS | {len(times)} HTTP calls | max {max(times):.0f} ms | {len(actions)} actions | 30 drafts | simulator fallback only {sum(scores)/len(scores):.1f}/50")
