@@ -22,3 +22,6 @@ __pycache__/
 # Ignore test logs and temporary files
 *.log
 scratch/
+expanded/
+evaluation.json
+.env.*

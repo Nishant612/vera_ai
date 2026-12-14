@@ -21,26 +21,16 @@ Author: magicpin AI Challenge Team
 # =============================================================================
 
 # Your bot's URL (where your bot is running)
-BOT_URL = "http://127.0.0.1:8082"
-
-import os
-import sys
-
-# Force UTF-8 encoding for Windows consoles to support block characters
-if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8")
-
-from dotenv import load_dotenv
-load_dotenv(override=True)
+BOT_URL = "http://localhost:8080"
 
 # Choose your LLM provider: "openai", "anthropic", "gemini", "deepseek", "groq", "ollama", "openrouter"
-LLM_PROVIDER = "groq"
+LLM_PROVIDER = "openai"
 
 # Your API key (paste your key here)
-LLM_API_KEY = os.environ.get("GROQ_API_KEY")
+LLM_API_KEY = ""  # <-- PUT YOUR API KEY HERE
 
 # Model to use (leave empty for default, or specify like "gpt-4o", "claude-3-5-sonnet-20241022", etc.)
-LLM_MODEL = os.environ.get("GROQ_MODEL", "llama-3.1-70b-versatile")
+LLM_MODEL = ""  # <-- Optional: specify model or leave empty for default
 
 # For Ollama only: local server URL
 OLLAMA_URL = "http://localhost:11434"
@@ -48,42 +38,9 @@ OLLAMA_URL = "http://localhost:11434"
 # Which test to run by default
 TEST_SCENARIO = "all"
 
-# --- SYSTEM PATCHES (DO NOT REMOVE) ---
-import urllib.request
-import urllib.error
-import time
-
-_orig_req = urllib.request.Request
-class PatchedRequest(_orig_req):
-    def __init__(self, *args, **kwargs):
-        headers = kwargs.get('headers', {})
-        if 'User-Agent' not in headers:
-            headers['User-Agent'] = 'magicpin-ai-judge/1.0'
-        kwargs['headers'] = headers
-        super().__init__(*args, **kwargs)
-urllib.request.Request = PatchedRequest
-
-_orig_urlopen = urllib.request.urlopen
-def patched_urlopen(req, *args, **kwargs):
-    is_groq = hasattr(req, 'full_url') and "api.groq.com" in req.full_url
-    if is_groq:
-        for attempt in range(10):
-            try:
-                return _orig_urlopen(req, *args, **kwargs)
-            except urllib.error.HTTPError as e:
-                if e.code != 429 or attempt == 9:
-                    raise
-                retry_after = 2 ** attempt
-                print(f"\n[WARN] Groq rate limited (429); retrying in {retry_after}s...")
-                time.sleep(retry_after)
-    return _orig_urlopen(req, *args, **kwargs)
-urllib.request.urlopen = patched_urlopen
-# --------------------------------------
-
 # =============================================================================
 # ██████  END OF CONFIGURATION - DON'T EDIT BELOW THIS LINE ██████
 # =============================================================================
-
 
 import os
 import sys
@@ -734,7 +691,7 @@ class JudgeSimulator:
 
         for i in range(1, 5):
             print_info(f"Turn {i}: Sending auto-reply...")
-            data, err, _ = self.client.reply("conv_auto_test", mid, auto_msg, i + 1)
+            data, err, _ = self.client.reply(f"conv_auto_{i}", mid, auto_msg, i + 1)
 
             if err:
                 print_fail(f"Error: {err}")
@@ -751,7 +708,6 @@ class JudgeSimulator:
             else:
                 body = data.get("body", "")[:50]
                 print_warn(f"Turn {i}: Bot sent: \"{body}...\"")
-                print(f"DEBUG DATA: {data}")
 
         print_warn("Bot never ended after 4 auto-replies")
         return True
@@ -992,7 +948,8 @@ def main():
             sys.exit(1)
     except Exception as e:
         print_fail(f"LLM connection failed: {e}")
-        print_info("Check your API key and internet connection. Continuing with fallback scorer.")
+        print_info("Check your API key and internet connection")
+        sys.exit(1)
 
     # Run the judge
     judge = JudgeSimulator(llm)
